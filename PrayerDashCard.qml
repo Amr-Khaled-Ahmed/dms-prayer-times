@@ -1,7 +1,5 @@
 // PrayerDashCard.qml — Prayer Times Enhanced overview card for the Dashboard.
 // Shows the current prayer period and countdown by reading the shared cache.
-// Auto-location resolves coordinates through ip-api.com; Quran audio streams
-// from mp3quran.net and is handled by the widget and Dashboard tab.
 
 import QtQuick
 import QtQuick.Layouts
@@ -12,6 +10,7 @@ import qs.DCommon.Widgets
 import qs.Modules.Plugins
 import qs.Modules.DDash
 import qs.Modules.DDash.Overview
+import "."
 
 DashCardComponent {
     id: root
@@ -22,6 +21,20 @@ DashCardComponent {
                                    : (pluginData.use12H ?? false)
     readonly property string calcMethod: pluginData.calcMethod ?? "egypt"
     readonly property string asrMethod: pluginData.asrMethod ?? "standard"
+    readonly property string timeZoneName: pluginData.timeZoneName ?? ""
+    readonly property int imsakOffset: {
+        const value = Number(pluginData.imsakOffset)
+        return Number.isFinite(value) ? Math.max(0, Math.min(60, Math.round(value))) : 10
+    }
+    readonly property var prayerOffsets: ({
+        fajr: Number(pluginData.fajrOffset) || 0,
+        sunrise: Number(pluginData.sunriseOffset) || 0,
+        dhuhr: Number(pluginData.dhuhrOffset) || 0,
+        asr: Number(pluginData.asrOffset) || 0,
+        maghrib: Number(pluginData.maghribOffset) || 0,
+        isha: Number(pluginData.ishaOffset) || 0
+    })
+    readonly property bool hijriAfterMaghrib: pluginData.hijriAfterMaghrib ?? false
     readonly property int hijriOffset: {
         const value = Number(pluginData.hijriOffset)
         return Number.isFinite(value) ? Math.round(value) : 0
@@ -40,8 +53,24 @@ DashCardComponent {
     property int nextTotalSecs: 0
     property real periodProgress: 0
     property string dateHijr: ""
+    property string hijriNext: ""
+    property string tomorrowFajr: ""
+    property bool cacheStale: false
     property bool fetching: false
+    property bool isRefreshOwner: false
+    property string ownerToken: "dashcard-" + Math.random().toString(36).slice(2)
+    property int _retryMinutes: 5
+
     readonly property bool hasData: fajr !== "" && dhuhr !== "" && asr !== "" && maghrib !== "" && isha !== ""
+    readonly property bool isFriday: PrayerCore.isFriday(clock.date)
+    readonly property string displayNextName: nextName === "Dhuhr" && isFriday ? "Jumu'ah" : nextName
+    readonly property string displayCurrName: currName === "Dhuhr" && isFriday ? "Jumu'ah" : currName
+    readonly property string displayHijri: {
+        if (hijriAfterMaghrib && maghrib !== ""
+                && Qt.formatTime(clock.date, "HH:mm") >= maghrib && hijriNext !== "")
+            return hijriNext
+        return dateHijr
+    }
 
     readonly property real notifyMinutes: {
         const raw = pluginData.notifyMinutes
@@ -65,8 +94,14 @@ DashCardComponent {
     Process {
         id: pyRunner
         onExited: function(code) {
-            if (code === 0) cacheView.reload()
             root.fetching = false
+            if (code === 0) {
+                retryTimer.stop()
+                root._retryMinutes = 5
+                cacheView.reload()
+            } else if (root.isRefreshOwner) {
+                root.scheduleRetry()
+            }
         }
     }
 
@@ -79,18 +114,27 @@ DashCardComponent {
 
         onLoaded: {
             try {
-                const obj = JSON.parse(cacheView.text())
-                if (!Array.isArray(obj.times) || obj.times.length < 6) return
-                const t = obj.times
-                root.processPrayerData({
-                    Fajr: t[0],
-                    Sunrise: t[1],
-                    Dhuhr: t[2],
-                    Asr: t[3],
-                    Maghrib: t[4],
-                    Isha: t[5]
-                }, obj.hijri || "")
+                const parsed = PrayerCore.parseCache(JSON.parse(cacheView.text()))
+                if (parsed.ok) root.applyCache(parsed)
             } catch(e) {}
+        }
+    }
+
+    Connections {
+        target: root.pluginService
+        enabled: root.pluginService !== null
+
+        function onGlobalVarChanged(pluginId, name, value) {
+            if (pluginId !== root.pluginId) return
+            if (name === "refreshRequest" && root.isRefreshOwner)
+                root.doFetch()
+        }
+    }
+
+    Connections {
+        target: root
+        function onPluginServiceChanged() {
+            if (root.pluginService) root.claimRefreshOwner()
         }
     }
 
@@ -100,108 +144,122 @@ DashCardComponent {
         precision: SystemClock.Minutes
         onDateChanged: {
             if (root.nextTimeSec > 0) root.updateCountdown()
+            if (root.isRefreshOwner) root.doFetch()
         }
     }
 
     Timer {
         interval: 3600000
         repeat: true
-        running: root.live
-        onTriggered: root.fetch()
+        running: root.live && root.isRefreshOwner
+        onTriggered: root.doFetch()
+    }
+
+    Timer {
+        id: retryTimer
+        repeat: true
+        running: false
+        onTriggered: if (root.isRefreshOwner) root.doFetch()
     }
 
     Component.onCompleted: {
         Paths.mkdir(root.cacheDir)
-        root.fetch()
+        cacheView.reload()
+        Qt.callLater(root.claimRefreshOwner)
     }
 
-    onPluginDataChanged: Qt.callLater(root.fetch)
+    Component.onDestruction: {
+        PrayerCore.releaseOwner(root.pluginId, "refreshOwner", root.ownerToken)
+    }
+
+    onPluginDataChanged: Qt.callLater(function() {
+        if (root.isRefreshOwner) root.doFetch()
+    })
+
+    function claimRefreshOwner() {
+        if (!root.pluginService) return
+        if (PrayerCore.claimOwner(root.pluginId, "refreshOwner", root.ownerToken)) {
+            root.isRefreshOwner = true
+            Qt.callLater(root.doFetch)
+        }
+    }
+
+    function scheduleRetry() {
+        const minutes = Math.max(1, Math.min(30, root._retryMinutes))
+        root._retryMinutes = Math.min(30, minutes * 2)
+        retryTimer.interval = minutes * 60000
+        retryTimer.start()
+    }
 
     function fetch() {
+        if (!root.pluginService) return
+        if (PrayerCore.isOwner(root.pluginId, "refreshOwner", root.ownerToken))
+            root.doFetch()
+        else
+            PrayerCore.requestRefresh(root.pluginId)
+    }
+
+    function doFetch() {
         if (root.fetching) return
         const loc = pluginData.autoLocation === true
-        if (!loc && (!pluginData.latitude || !pluginData.longitude || !pluginData.timeZoneOffset))
-            return cacheView.reload()
+        const latitude = Number(pluginData.latitude)
+        const longitude = Number(pluginData.longitude)
+        const offset = Number(pluginData.timeZoneOffset)
+        const safeOffset = Number.isFinite(offset) ? offset : 0
+        const manualOk = PrayerCore.hasUsableManualLocation(
+                pluginData.latitude, pluginData.longitude,
+                pluginData.timeZoneName, pluginData.timeZoneOffset)
+        const useAuto = loc || !manualOk
+        retryTimer.stop()
+        root._retryMinutes = 5
         root.fetching = true
         const args = ["python3", root.pluginDir + "get_times.py", root.cachePath]
-        if (loc) args.push("auto")
-        else args.push("manual", pluginData.latitude, pluginData.longitude, pluginData.timeZoneOffset)
+        if (useAuto) args.push("auto")
+        else args.push("manual", String(latitude), String(longitude), String(safeOffset))
         args.push("--method", root.calcMethod)
         args.push("--asr", root.asrMethod)
         args.push("--hijri-offset", String(root.hijriOffset))
+        args.push("--imsak-offset", String(root.imsakOffset))
+        if (root.timeZoneName !== "")
+            args.push("--timezone", root.timeZoneName)
+        for (const key in root.prayerOffsets) {
+            if (root.prayerOffsets[key] !== 0)
+                args.push("--" + key + "-offset", String(root.prayerOffsets[key]))
+        }
         pyRunner.command = args
         pyRunner.running = false
         pyRunner.running = true
     }
 
-    function stripTZ(s) {
-        return s ? String(s).split(" ")[0] : ""
-    }
-
-    function timeToMin(hhmm) {
-        const p = String(hhmm).split(":")
-        return parseInt(p[0], 10) * 60 + parseInt(p[1], 10)
-    }
-
-    function formatTime(t) {
-        if (!t || t === "") return ""
-        if (!root.use12H) return t
-        const p = t.split(":")
-        if (p.length < 2) return t
-        let h = parseInt(p[0], 10)
-        const ampm = h >= 12 ? "PM" : "AM"
-        h = h % 12
-        if (h === 0) h = 12
-        return h + ":" + p[1] + " " + ampm
-    }
-
-    function formatCountdown(secs) {
-        if (secs <= 0) return "0 min"
-        const h = Math.floor(secs / 3600)
-        const m = Math.floor((secs % 3600) / 60)
-        const mm = (m < 10 ? "0" : "") + m
-        return h > 0 ? h + ":" + mm : m + " min"
-    }
-
-    function getPrayerIcon(name) {
-        const m = {
-            Fajr: "bedtime",
-            Dhuhr: "wb_sunny",
-            Asr: "light_mode",
-            Maghrib: "wb_twilight",
-            Isha: "bedtime"
-        }
-        return m[name] || "mosque"
-    }
-
-    function processPrayerData(timings, hijri) {
-        root.fajr = stripTZ(timings.Fajr)
-        root.dhuhr = stripTZ(timings.Dhuhr)
-        root.asr = stripTZ(timings.Asr)
-        root.maghrib = stripTZ(timings.Maghrib)
-        root.isha = stripTZ(timings.Isha)
-        root.dateHijr = hijri
+    function applyCache(parsed) {
+        root.fajr = parsed.times.fajr
+        root.dhuhr = parsed.times.dhuhr
+        root.asr = parsed.times.asr
+        root.maghrib = parsed.times.maghrib
+        root.isha = parsed.times.isha
+        root.dateHijr = parsed.dateHijr
+        root.hijriNext = parsed.dateHijrNext
+        root.tomorrowFajr = parsed.tomorrowFajr
+        root.cacheStale = parsed.stale
         root.refreshPeriod(Qt.formatTime(clock.date, "HH:mm"))
         root.updateCountdown()
     }
 
+    function currentTimes() {
+        return {
+            fajr: root.fajr, sunrise: "", dhuhr: root.dhuhr,
+            asr: root.asr, maghrib: root.maghrib, isha: root.isha, imsak: ""
+        }
+    }
+
+    function formatTime(value) { return PrayerCore.formatTime(value, root.use12H) }
+    function formatCountdown(secs) { return PrayerCore.formatCountdown(secs, false) }
+    function getPrayerIcon(name) { return PrayerCore.getPrayerIcon(name) }
+
     function refreshPeriod(now) {
         if (!root.hasData) return false
-        let period
-        if (now < root.fajr) {
-            period = { currName: "Isha", prevTime: root.isha, nextName: "Fajr", nextTime: root.fajr }
-        } else if (now < root.dhuhr) {
-            period = { currName: "Fajr", prevTime: root.fajr, nextName: "Dhuhr", nextTime: root.dhuhr }
-        } else if (now < root.asr) {
-            period = { currName: "Dhuhr", prevTime: root.dhuhr, nextName: "Asr", nextTime: root.asr }
-        } else if (now < root.maghrib) {
-            period = { currName: "Asr", prevTime: root.asr, nextName: "Maghrib", nextTime: root.maghrib }
-        } else if (now < root.isha) {
-            period = { currName: "Maghrib", prevTime: root.maghrib, nextName: "Isha", nextTime: root.isha }
-        } else {
-            period = { currName: "Isha", prevTime: root.isha, nextName: "Fajr", nextTime: root.fajr }
-        }
-        root.nextTimeSec = timeToMin(period.nextTime) * 60
+        const period = PrayerCore.determinePeriod(now, root.currentTimes(), root.tomorrowFajr)
+        root.nextTimeSec = PrayerCore.timeToMin(period.nextTime) * 60
         root.currName = period.currName
         root.prevTime = period.prevTime
         root.nextName = period.nextName
@@ -216,7 +274,7 @@ DashCardComponent {
         }
         const d = clock.date
         const nowSec = d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()
-        const prevSec = timeToMin(root.prevTime) * 60
+        const prevSec = PrayerCore.timeToMin(root.prevTime) * 60
         let total = root.nextTimeSec - prevSec
         if (total <= 0) total += 86400
         let elapsed = nowSec - prevSec
@@ -230,7 +288,7 @@ DashCardComponent {
         const nowSec = d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()
         let diff = root.nextTimeSec - nowSec
         if (root.nextTimeSec > 0 && diff <= 0) {
-            if (refreshPeriod(Qt.formatTime(d, "HH:mm")))
+            if (root.refreshPeriod(Qt.formatTime(d, "HH:mm")))
                 diff = root.nextTimeSec - nowSec
         }
         if (diff < 0) diff += 86400
@@ -275,21 +333,35 @@ DashCardComponent {
                 }
 
                 StyledText {
-                    text: root.nextName !== "" ? root.nextName : (root.hasData ? "—" : "Not set")
+                    text: root.nextName !== ""
+                          ? root.displayNextName
+                          : (root.hasData ? "—" : "Not set")
                     font.pixelSize: Theme.fontSizeLarge
                     font.weight: Theme.fontWeightBold
                     color: root.contentColor
                 }
             }
 
-            StyledText {
+            Column {
                 Layout.alignment: Qt.AlignVCenter
-                Layout.maximumWidth: 100
-                text: root.dateHijr
-                font.pixelSize: Theme.fontSizeXSmall
-                color: root.mutedColor
-                elide: Text.ElideRight
-                horizontalAlignment: Text.AlignRight
+                spacing: 0
+
+                StyledText {
+                    Layout.maximumWidth: 100
+                    text: root.cacheStale ? "Outdated" : root.displayHijri
+                    font.pixelSize: Theme.fontSizeXSmall
+                    color: root.cacheStale ? Theme.tertiary : root.mutedColor
+                    elide: Text.ElideRight
+                    horizontalAlignment: Text.AlignRight
+                }
+
+                StyledText {
+                    visible: root.cacheStale
+                    text: "saved"
+                    font.pixelSize: Theme.fontSizeXSmall
+                    color: root.mutedColor
+                    horizontalAlignment: Text.AlignRight
+                }
             }
         }
 
@@ -320,7 +392,7 @@ DashCardComponent {
 
                 StyledText {
                     anchors.horizontalCenter: parent.horizontalCenter
-                    text: root.hasData ? root.nextName : "Open settings"
+                    text: root.hasData ? root.displayNextName : "Open settings"
                     font.pixelSize: Theme.fontSizeXSmall
                     color: root.mutedColor
                 }
@@ -345,7 +417,8 @@ DashCardComponent {
 
             StyledText {
                 Layout.maximumWidth: parent.width / 2
-                text: root.hasData && root.currName !== "" ? (root.currName + " now") : ""
+                text: root.hasData && root.displayCurrName !== ""
+                      ? (root.displayCurrName + " now") : ""
                 font.pixelSize: Theme.fontSizeXSmall
                 color: root.mutedColor
                 elide: Text.ElideRight

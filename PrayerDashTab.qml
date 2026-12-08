@@ -13,6 +13,7 @@ import qs.DCommon.Widgets
 import qs.Modules.Plugins
 import qs.Modules.DDash
 import qs.Modules.DDash.Overview
+import "."
 
 DashTabComponent {
     id: root
@@ -31,6 +32,20 @@ DashTabComponent {
     readonly property bool showSunrise: pluginData.showSunrise ?? true
     readonly property string calcMethod: pluginData.calcMethod ?? "egypt"
     readonly property string asrMethod: pluginData.asrMethod ?? "standard"
+    readonly property string timeZoneName: pluginData.timeZoneName ?? ""
+    readonly property int imsakOffset: {
+        const value = Number(pluginData.imsakOffset)
+        return Number.isFinite(value) ? Math.max(0, Math.min(60, Math.round(value))) : 10
+    }
+    readonly property var prayerOffsets: ({
+        fajr: Number(pluginData.fajrOffset) || 0,
+        sunrise: Number(pluginData.sunriseOffset) || 0,
+        dhuhr: Number(pluginData.dhuhrOffset) || 0,
+        asr: Number(pluginData.asrOffset) || 0,
+        maghrib: Number(pluginData.maghribOffset) || 0,
+        isha: Number(pluginData.ishaOffset) || 0
+    })
+    readonly property bool hijriAfterMaghrib: pluginData.hijriAfterMaghrib ?? false
     readonly property int hijriOffset: {
         const value = Number(pluginData.hijriOffset)
         return Number.isFinite(value) ? Math.round(value) : 0
@@ -66,6 +81,16 @@ DashTabComponent {
     property int    nextTotalSecs:  0
     property real   periodProgress: 0
     property bool   fetching:       false
+    property bool   cacheStale:     false
+    property string cacheDate:      ""
+    property string tomorrowFajr:   ""
+    property string hijriNext:      ""
+    property int    qibla:          -1
+    property bool   isRefreshOwner: false
+    property string ownerToken:     "dashtab-" + Math.random().toString(36).slice(2)
+    property int    _retryMinutes:  5
+    property bool   quranPaused:    false
+    property bool   _stoppingQuran: false
 
     // Quran state (independent copy for the dash tab)
     property bool   showQuranPanel:    false
@@ -96,39 +121,36 @@ DashTabComponent {
     readonly property string cacheDir: Paths.strip(Paths.cache) + "/prayerTimesEnhanced"
     readonly property string cachePath: cacheDir + "/cache.json"
     readonly property string reciterCachePath: cacheDir + "/reciters.json"
+    readonly property string mpvSocket: cacheDir + "/mpv.sock"
 
-    // ── Surah name list (Arabic) ────────────────────────────────────────────
-    readonly property var surahNames: [
-        "الفاتحة","البقرة","آل عمران","النساء","المائدة","الأنعام","الأعراف","الأنفال",
-        "التوبة","يونس","هود","يوسف","الرعد","إبراهيم","الحجر","النحل",
-        "الإسراء","الكهف","مريم","طه","الأنبياء","الحج","المؤمنون","النور",
-        "الفرقان","الشعراء","النمل","القصص","العنكبوت","الروم","لقمان","السجدة",
-        "الأحزاب","سبأ","فاطر","يس","الصافات","ص","الزمر","غافر",
-        "فصلت","الشورى","الزخرف","الدخان","الجاثية","الأحقاف","محمد","الفتح",
-        "الحجرات","ق","الذاريات","الطور","النجم","القمر","الرحمن","الواقعة",
-        "الحديد","المجادلة","الحشر","الممتحنة","الصف","الجمعة","المنافقون","التغابن",
-        "الطلاق","التحريم","الملك","القلم","الحاقة","المعارج","نوح","الجن",
-        "المزمل","المدثر","القيامة","الإنسان","المرسلات","النبأ","النازعات","عبس",
-        "التكوير","الانفطار","المطففين","الانشقاق","البروج","الطارق","الأعلى","الغاشية",
-        "الفجر","البلد","الشمس","الليل","الضحى","الشرح","التين","العلق",
-        "القدر","البينة","الزلزلة","العاديات","القارعة","التكاثر","العصر","الهمزة",
-        "الفيل","قريش","الماعون","الكوثر","الكافرون","النصر","المسد","الإخلاص",
-        "الفلق","الناس"
-    ]
+    // Hijri date to display, optionally advanced after Maghrib.
+    readonly property string displayHijri: {
+        if (root.hijriAfterMaghrib && root.maghrib !== ""
+                && Qt.formatTime(clock.date, "HH:mm") >= root.maghrib
+                && root.hijriNext !== "")
+            return root.hijriNext
+        return root.dateHijr
+    }
+
+    readonly property var surahNames: PrayerCore.surahNames
 
     // ── Back-end processes ───────────────────────────────────────────────────
     Process {
         id: pyRunner
         onExited: function(code) {
+            root.fetching = false
             if (code === 0) {
+                root.clearRetry()
                 cacheView.reload()
                 if (root.hasPrayerData) root.statusMessage = ""
             } else {
-                root.statusMessage = root.hasPrayerData
+                const manual = root.hasManualLocation()
+                const auto = pluginData.autoLocation === true
+                root.statusMessage = (manual || auto)
                         ? "Update failed; showing saved prayer times."
-                        : "Could not load prayer times. Check your location settings."
+                        : "Automatic location failed. Set coordinates in settings or check your internet connection."
+                if (root.isRefreshOwner) root.scheduleRetry()
             }
-            root.fetching = false
         }
     }
 
@@ -141,20 +163,12 @@ DashTabComponent {
 
         onLoaded: {
             try {
-                const obj = JSON.parse(cacheView.text())
-                if (!Array.isArray(obj.times) || obj.times.length < 6) {
+                const parsed = PrayerCore.parseCache(JSON.parse(cacheView.text()))
+                if (!parsed.ok) {
                     console.warn("Prayer Times: cached schedule has an invalid format")
                     return
                 }
-                const t = obj.times
-                root.processPrayerData({
-                    timings: {
-                        Fajr:    t[0], Sunrise: t[1], Dhuhr:   t[2],
-                        Asr:     t[3], Maghrib: t[4], Isha:    t[5],
-                        Imsak:   obj.imsak || t[6] || "", Sunset:  t[4]
-                    },
-                    date: { readable: obj.date || "", hijri: obj.hijri || "" }
-                })
+                root.applyCache(parsed)
             } catch(e) {
                 console.warn("Prayer Times: couldn't parse cached schedule:", e)
             }
@@ -185,15 +199,10 @@ DashTabComponent {
 
         onLoaded: {
             try {
-                const obj = JSON.parse(reciterCacheView.text())
-                const safeReciters = Array.isArray(obj.reciters)
-                    ? obj.reciters.filter(function(r) {
-                        return r && typeof r.server === "string" && r.server.startsWith("https://")
-                    })
-                    : []
+                const safeReciters = PrayerCore.parseReciters(JSON.parse(reciterCacheView.text()))
                 if (safeReciters.length > 0) {
                     root.reciters = safeReciters
-                    if (root.selectedReciter >= root.reciters.length)
+                    if (root.selectedReciter < 0 || root.selectedReciter >= root.reciters.length)
                         root.selectedReciter = 0
                 }
             } catch(e) {
@@ -205,7 +214,69 @@ DashTabComponent {
     Process {
         id: quranPlayer
         running: false
-        onExited: function() { root.quranPlaying = false; root.playingSurah = -1 }
+        onExited: function() {
+            root.quranPlaying = false
+            root.quranPaused = false
+            if (root._stoppingQuran) {
+                root._stoppingQuran = false
+                root.playingSurah = -1
+                return
+            }
+            const next = root.playingSurah >= 1 && root.playingSurah < 114
+                    ? root.playingSurah + 1 : -1
+            root.playingSurah = -1
+            if (next > 0)
+                Qt.callLater(function() { root.playSurah(root.selectedReciter, next) })
+        }
+    }
+
+    // ── Ownership / coordination ────────────────────────────────────────────
+    Connections {
+        target: root.pluginService
+        enabled: root.pluginService !== null
+
+        function onGlobalVarChanged(pluginId, name, value) {
+            if (pluginId !== root.pluginId) return
+            if (name === "audioOwner" && value !== "" && value !== root.ownerToken)
+                root.stopQuran()
+            else if (name === "refreshRequest" && root.isRefreshOwner)
+                root.doFetch()
+        }
+    }
+
+    Connections {
+        target: root
+        function onPluginServiceChanged() {
+            if (!root.pluginService) return
+            root.loadLastReciter()
+            root.claimRefreshOwner()
+        }
+    }
+
+    function loadLastReciter() {
+        const last = Number(pluginData.quranLastReciter)
+        if (Number.isFinite(last) && last >= 0 && last < 2147483647)
+            root.selectedReciter = Math.round(last)
+    }
+
+    function claimRefreshOwner() {
+        if (!root.pluginService) return
+        if (PrayerCore.claimOwner(root.pluginId, "refreshOwner", root.ownerToken)) {
+            root.isRefreshOwner = true
+            Qt.callLater(root.doFetch)
+        }
+    }
+
+    function scheduleRetry() {
+        const minutes = Math.max(1, Math.min(30, root._retryMinutes))
+        root._retryMinutes = Math.min(30, minutes * 2)
+        retryTimer.interval = minutes * 60000
+        retryTimer.start()
+    }
+
+    function clearRetry() {
+        retryTimer.stop()
+        root._retryMinutes = 5
     }
 
     // ── Clock & timers ───────────────────────────────────────────────────────
@@ -213,22 +284,41 @@ DashTabComponent {
         id: clock
         enabled: root.live
         precision: SystemClock.Minutes
-        onDateChanged: { if (root.nextTimeSec > 0) root.updateCountdown() }
+        onDateChanged: {
+            if (root.nextTimeSec > 0) root.updateCountdown()
+            root.loadPluginData()
+            if (root.isRefreshOwner) root.doFetch()
+        }
     }
 
     Timer {
-        interval: 3600000; repeat: true; running: root.live
-        onTriggered: root.fetchPrayerTimes()
+        interval: 3600000; repeat: true; running: root.live && root.isRefreshOwner
+        onTriggered: root.doFetch()
+    }
+
+    Timer {
+        id: retryTimer
+        repeat: true
+        running: false
+        onTriggered: if (root.isRefreshOwner) root.doFetch()
     }
 
     Component.onCompleted: {
         Paths.mkdir(root.cacheDir)
         cacheView.reload()
-        root.fetchPrayerTimes()
         reciterCacheView.reload()
+        Qt.callLater(root.claimRefreshOwner)
     }
 
-    onPluginDataChanged: Qt.callLater(root.fetchPrayerTimes)
+    Component.onDestruction: {
+        PrayerCore.releaseOwner(root.pluginId, "refreshOwner", root.ownerToken)
+        root.stopQuran()
+    }
+
+    onPluginDataChanged: Qt.callLater(function() {
+        root.loadLastReciter()
+        if (root.isRefreshOwner) root.doFetch()
+    })
 
     onShowQuranPanelChanged: {
         if (showQuranPanel && root.reciters.length === 0 && !root.fetchingReciters)
@@ -237,119 +327,111 @@ DashTabComponent {
 
     // ── Helper functions ─────────────────────────────────────────────────────
     function fetchPrayerTimes() {
+        if (!root.pluginService) return
+        if (PrayerCore.isOwner(root.pluginId, "refreshOwner", root.ownerToken))
+            root.doFetch()
+        else
+            PrayerCore.requestRefresh(root.pluginId)
+    }
+
+    function doFetch() {
         if (root.fetching) return
         const loc = pluginData.autoLocation === true
         const latitude = Number(pluginData.latitude)
         const longitude = Number(pluginData.longitude)
         const offset = Number(pluginData.timeZoneOffset)
+        const safeOffset = Number.isFinite(offset) ? offset : 0
         const validManualLocation = root.hasManualLocation()
-        if (!loc && !validManualLocation) {
-            root.statusMessage = root.hasPrayerData
-                    ? "Showing saved times. Add a valid location to refresh them."
-                    : "Set your latitude, longitude and UTC offset in plugin settings."
-            return
-        }
-        root.statusMessage = "Updating prayer times…"
+        const useAuto = loc || !validManualLocation
+        root.clearRetry()
+        root.statusMessage = (useAuto && !loc)
+                ? "No valid manual location — using automatic location…"
+                : "Updating prayer times…"
         root.fetching = true
         const args = ["python3", root.pluginDir + "get_times.py", root.cachePath]
-        if (loc) {
+        if (useAuto) {
             args.push("auto")
         } else {
-            args.push("manual", String(latitude), String(longitude), String(offset))
+            args.push("manual", String(latitude), String(longitude), String(safeOffset))
         }
         args.push("--method", root.calcMethod)
         args.push("--asr", root.asrMethod)
         args.push("--hijri-offset", String(root.hijriOffset))
+        args.push("--imsak-offset", String(root.imsakOffset))
+        if (root.timeZoneName !== "")
+            args.push("--timezone", root.timeZoneName)
+        for (const key in root.prayerOffsets) {
+            if (root.prayerOffsets[key] !== 0)
+                args.push("--" + key + "-offset", String(root.prayerOffsets[key]))
+        }
         pyRunner.command = args
         pyRunner.running = false
         pyRunner.running = true
     }
 
-    function stripTZ(s) { return s ? s.split(" ")[0] : "" }
-    function hasManualLocation() {
-        const latitude = Number(pluginData.latitude)
-        const longitude = Number(pluginData.longitude)
-        const offset = Number(pluginData.timeZoneOffset)
-        return String(pluginData.latitude ?? "").trim() !== ""
-                && String(pluginData.longitude ?? "").trim() !== ""
-                && String(pluginData.timeZoneOffset ?? "").trim() !== ""
-                && Number.isFinite(latitude) && latitude >= -90 && latitude <= 90
-                && Number.isFinite(longitude) && longitude >= -180 && longitude <= 180
-                && Number.isFinite(offset) && offset >= -14 && offset <= 14
-    }
-    function timeToMin(hhmm) {
-        const p = hhmm.split(":"); return parseInt(p[0]) * 60 + parseInt(p[1])
-    }
-    function formatTime(t) {
-        if (!t || t === "") return ""
-        if (!root.use12H) return t
-        const p = t.split(":"); let h = parseInt(p[0])
-        const ampm = h >= 12 ? "PM" : "AM"; h = h % 12; if (h === 0) h = 12
-        return h + ":" + p[1] + " " + ampm
-    }
-    function formatGregorian(value) {
-        if (!value) return ""
-        let text = String(value)
-        if (text.indexOf("T") === -1 && text.length === 10)
-            text += "T12:00:00"
-        const d = new Date(text)
-        if (isNaN(d.getTime())) return String(value)
-        return d.toLocaleDateString(Qt.locale(), Locale.LongFormat)
-    }
-
-    function formatCountdown(secs) {
-        if (secs <= 0) return "0 min"
-        const h = Math.floor(secs / 3600), m = Math.floor((secs % 3600) / 60)
-        const mm = (m < 10 ? "0" : "") + m
-        return h > 0 ? (h < 10 ? "0" : "") + h + ":" + mm : m + " min"
-    }
-    function determinePeriod(now, fajr, dhuhr, asr, maghrib, isha) {
-        if (now < fajr)    return { currName:"Isha",    prevTime:isha,    nextName:"Fajr",    nextTime:fajr    }
-        if (now < dhuhr)   return { currName:"Fajr",    prevTime:fajr,    nextName:"Dhuhr",   nextTime:dhuhr   }
-        if (now < asr)     return { currName:"Dhuhr",   prevTime:dhuhr,   nextName:"Asr",     nextTime:asr     }
-        if (now < maghrib) return { currName:"Asr",     prevTime:asr,     nextName:"Maghrib", nextTime:maghrib }
-        if (now < isha)    return { currName:"Maghrib", prevTime:maghrib, nextName:"Isha",    nextTime:isha    }
-        return             { currName:"Isha",    prevTime:isha,    nextName:"Fajr",    nextTime:fajr    }
-    }
-    function processPrayerData(data) {
-        if (!data || !data.timings || !data.timings.Fajr || !data.timings.Dhuhr
-                || !data.timings.Asr || !data.timings.Maghrib || !data.timings.Isha) {
-            console.warn("Prayer Times: received an incomplete schedule")
-            return
+    function applyCache(parsed) {
+        root.fajr = parsed.times.fajr
+        root.dhuhr = parsed.times.dhuhr
+        root.asr = parsed.times.asr
+        root.maghrib = parsed.times.maghrib
+        root.isha = parsed.times.isha
+        root.imsak = parsed.times.imsak
+        root.sunrise = parsed.times.sunrise
+        root.dateGreg = parsed.dateGreg
+        root.dateHijr = parsed.dateHijr
+        root.hijriNext = parsed.dateHijrNext
+        root.tomorrowFajr = parsed.tomorrowFajr
+        root.qibla = parsed.qibla
+        if (root.qibla < 0) {
+            const lat = Number(pluginData.latitude)
+            const lon = Number(pluginData.longitude)
+            if (Number.isFinite(lat) && Number.isFinite(lon))
+                root.qibla = PrayerCore.qiblaBearing(lat, lon)
         }
-        root.fajr    = stripTZ(data.timings.Fajr)
-        root.dhuhr   = stripTZ(data.timings.Dhuhr)
-        root.asr     = stripTZ(data.timings.Asr)
-        root.maghrib = stripTZ(data.timings.Maghrib)
-        root.isha    = stripTZ(data.timings.Isha)
-        root.imsak   = stripTZ(data.timings.Imsak || "")
-        root.sunrise = stripTZ(data.timings.Sunrise || "")
-        const rawGreg = data.date.readable || ""
-        root.dateGreg = root.formatGregorian(rawGreg)
-        root.dateHijr = data.date.hijri || ""
+        root.cacheStale = parsed.stale
+        root.cacheDate = parsed.dateGreg
         root.hasPrayerData = true
         if (!root.fetching) {
-            const locationConfigured = pluginData.autoLocation === true || root.hasManualLocation()
-            const today = Qt.formatDate(clock.date, "yyyy-MM-dd")
-            if (!locationConfigured) {
-                root.statusMessage = rawGreg !== today
-                        ? "Showing saved times from " + root.dateGreg + ". Set a valid location to calculate today's schedule."
-                        : "Showing saved times. Add a valid location to refresh them."
+            const manual = root.hasManualLocation()
+            const auto = pluginData.autoLocation === true
+            if (parsed.stale) {
+                root.statusMessage = (manual || auto)
+                        ? "Saved schedule is from " + parsed.dateGreg
+                          + ". Refresh to calculate today's times."
+                        : "Saved schedule is outdated. Trying automatic location…"
             } else {
-                root.statusMessage = rawGreg !== today
-                        ? "Saved schedule is from " + root.dateGreg + ". Refresh to calculate today's times."
-                        : ""
+                root.statusMessage = ""
             }
         }
-        const now = Qt.formatTime(clock.date, "HH:mm")
-        root.refreshPeriod(now)
+        root.refreshPeriod(Qt.formatTime(clock.date, "HH:mm"))
         root.updateCountdown()
     }
+
+    function currentTimes() {
+        return {
+            fajr: root.fajr, sunrise: root.sunrise, dhuhr: root.dhuhr,
+            asr: root.asr, maghrib: root.maghrib, isha: root.isha,
+            imsak: root.imsak
+        }
+    }
+
+    function hasManualLocation() {
+        return PrayerCore.hasUsableManualLocation(
+            pluginData.latitude, pluginData.longitude,
+            pluginData.timeZoneName, pluginData.timeZoneOffset)
+    }
+    function stripTZ(value) { return PrayerCore.stripTZ(value) }
+    function timeToMin(hhmm) { return PrayerCore.timeToMin(hhmm) }
+    function formatTime(value) { return PrayerCore.formatTime(value, root.use12H) }
+    function formatGregorian(value) { return PrayerCore.formatGregorian(value) }
+    function formatCountdown(secs) { return PrayerCore.formatCountdown(secs, false) }
+    function pad3(value) { return PrayerCore.pad3(value) }
+
     function refreshPeriod(now) {
         if (!root.fajr || !root.dhuhr || !root.asr || !root.maghrib || !root.isha)
             return false
-        const period = determinePeriod(now, root.fajr, root.dhuhr, root.asr, root.maghrib, root.isha)
-        root.nextTimeSec = timeToMin(period.nextTime) * 60
+        const period = PrayerCore.determinePeriod(now, root.currentTimes(), root.tomorrowFajr)
+        root.nextTimeSec = PrayerCore.timeToMin(period.nextTime) * 60
         root.currName = period.currName
         root.prevTime = period.prevTime
         root.nextName = period.nextName
@@ -364,7 +446,7 @@ DashTabComponent {
         }
         const d = clock.date
         const nowSec = d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()
-        const prevSec = timeToMin(root.prevTime) * 60
+        const prevSec = PrayerCore.timeToMin(root.prevTime) * 60
         let total = root.nextTimeSec - prevSec
         if (total <= 0) total += 86400
         let elapsed = nowSec - prevSec
@@ -373,12 +455,10 @@ DashTabComponent {
         root.periodProgress = Math.max(0, Math.min(1, elapsed / total))
     }
     function updateCountdown() {
-        const now    = clock.date
+        const now = clock.date
         const nowSec = now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds()
         let diff = root.nextTimeSec - nowSec
 
-        // Advance immediately when a prayer has passed so the card never shows
-        // a stale ~24h countdown between cache refreshes.
         if (root.nextTimeSec > 0 && diff <= 0) {
             if (root.refreshPeriod(Qt.formatTime(now, "HH:mm")))
                 diff = root.nextTimeSec - nowSec
@@ -387,33 +467,12 @@ DashTabComponent {
         root.nextTotalSecs = Math.max(0, diff)
         root.updateProgress()
     }
-    function getPrayerIcon(name) {
-        const m = { Fajr:"bedtime", Dhuhr:"wb_sunny", Asr:"light_mode", Maghrib:"wb_twilight", Isha:"bedtime" }
-        return m[name] || "mosque"
-    }
+    function getPrayerIcon(name) { return PrayerCore.getPrayerIcon(name) }
     function scheduleItems() {
-        const items = []
-        if (root.showImsak)
-            items.push({ label: "Imsak", time: root.imsak, icon: "moon_stars" })
-        items.push({ label: "Fajr", time: root.fajr, icon: "bedtime" })
-        if (root.showSunrise)
-            items.push({ label: "Sunrise", time: root.sunrise, icon: "wb_twilight" })
-        items.push({ label: "Dhuhr", time: root.dhuhr, icon: "wb_sunny" })
-        items.push({ label: "Asr", time: root.asr, icon: "light_mode" })
-        items.push({ label: "Maghrib", time: root.maghrib, icon: "wb_twilight" })
-        items.push({ label: "Isha", time: root.isha, icon: "bedtime" })
-        return items
+        return PrayerCore.scheduleItems(root.currentTimes(), root.showImsak, root.showSunrise, clock.date)
     }
-    function timelineItems() {
-        return [
-            { label: "Fajr", time: root.fajr, icon: "bedtime" },
-            { label: "Dhuhr", time: root.dhuhr, icon: "wb_sunny" },
-            { label: "Asr", time: root.asr, icon: "light_mode" },
-            { label: "Maghrib", time: root.maghrib, icon: "wb_twilight" },
-            { label: "Isha", time: root.isha, icon: "bedtime" }
-        ]
-    }
-    function pad3(n) { let s = "" + n; while (s.length < 3) s = "0" + s; return s }
+    function timelineItems() { return PrayerCore.timelineItems(root.currentTimes(), clock.date) }
+
     function doFetchReciters() {
         if (root.fetchingReciters) return
         root.fetchingReciters = true
@@ -421,34 +480,49 @@ DashTabComponent {
         reciterFetcher.running = true
     }
     function filteredReciters() {
-        const query = root.reciterSearch.trim().toLowerCase()
-        if (query === "") return []
-        const matches = []
-        for (let i = 0; i < root.reciters.length; i++) {
-            const reciter = root.reciters[i]
-            const searchable = (String(reciter.name || "") + " "
-                               + String(reciter.moshaf_name || "")).toLowerCase()
-            if (searchable.includes(query))
-                matches.push({ index: i, reciter: reciter })
-        }
-        return matches
+        return PrayerCore.filterReciters(root.reciters, root.reciterSearch)
     }
+
+    function selectReciter(index) {
+        if (index < 0 || index >= root.reciters.length) return
+        root.selectedReciter = index
+        root.setData("quranLastReciter", index)
+    }
+
     function playSurah(ridx, num) {
-        if (!root.reciters.length) return
         const reciter = root.reciters[ridx]
-        if (!reciter || typeof reciter.server !== "string"
-                || !reciter.server.startsWith("https://"))
-            return
-        const url = reciter.server + pad3(num) + ".mp3"
-        quranPlayer.command = ["sh", "-c",
-            "if command -v mpv >/dev/null 2>&1; then exec mpv --no-video --really-quiet -- \"$0\"; " +
-            "elif command -v ffplay >/dev/null 2>&1; then exec ffplay -nodisp -autoexit -loglevel quiet -- \"$0\"; " +
-            "elif command -v cvlc >/dev/null 2>&1; then exec cvlc --play-and-exit -q -- \"$0\"; " +
-            "else dms notify -a 'Prayer Times Enhanced' 'No audio player found — install mpv, ffplay, or cvlc'; fi", url]
-        quranPlayer.running = false; quranPlayer.running = true
-        root.playingSurah = num; root.quranPlaying = true
+        const url = PrayerCore.surahAudioUrl(reciter, num)
+        if (url === "") return
+        if (PrayerCore.audioOwnedByOther(root.pluginId, root.ownerToken))
+            root.stopQuran()
+        PrayerCore.claimAudio(root.pluginId, root.ownerToken, "quran", num)
+        root._stoppingQuran = false
+        quranPlayer.command = PrayerCore.playerCommandFor(url, { ipcSocket: root.mpvSocket })
+        quranPlayer.running = false
+        quranPlayer.running = true
+        root.playingSurah = num
+        root.quranPlaying = true
+        root.quranPaused = false
+        root.setData("quranLastReciter", ridx)
+        root.setData("quranLastSurah", num)
     }
-    function stopQuran() { quranPlayer.running = false; root.quranPlaying = false; root.playingSurah = -1 }
+
+    function stopQuran() {
+        if (quranPlayer.running) {
+            root._stoppingQuran = true
+            quranPlayer.running = false
+        }
+        root.quranPlaying = false
+        root.quranPaused = false
+        root.playingSurah = -1
+        PrayerCore.releaseAudio(root.pluginId, root.ownerToken)
+    }
+
+    function toggleQuranPause() {
+        if (!root.quranPlaying || !PrayerCore.canPause()) return
+        root.quranPaused = !root.quranPaused
+        PrayerCore.mpvCommand(root.mpvSocket, ["set_property", "pause", root.quranPaused])
+    }
 
     // ── Focus & height ───────────────────────────────────────────────────────
     focusTarget: mainContent
@@ -498,10 +572,11 @@ DashTabComponent {
                 StyledText {
                     Layout.fillWidth: true
                     text: root.dateGreg !== ""
-                          ? root.dateGreg + (root.dateHijr !== "" ? " · " + root.dateHijr : "")
+                          ? root.dateGreg + (root.displayHijri !== "" ? " · " + root.displayHijri : "")
+                            + (root.cacheStale ? " · Outdated" : "")
                           : (root.fetching ? "Calculating today's schedule…" : "Your daily prayer schedule")
                     font.pixelSize: Theme.fontSizeSmall
-                    color: Theme.surfaceVariantText
+                    color: root.cacheStale ? Theme.tertiary : Theme.surfaceVariantText
                     elide: Text.ElideRight
                     horizontalAlignment: Text.AlignLeft
                 }
@@ -665,6 +740,47 @@ DashTabComponent {
             }
         }
 
+        // ── Qibla ────────────────────────────────────────────────────────────
+        Card {
+            width: parent.width
+            height: qiblaRow.implicitHeight + Theme.spacingM * 2
+            pad: Theme.spacingM
+            visible: root.qibla >= 0
+
+            RowLayout {
+                id: qiblaRow
+                width: parent.width
+                spacing: Theme.spacingM
+
+                DIcon {
+                    Layout.preferredWidth: Theme.iconSize
+                    Layout.preferredHeight: Theme.iconSize
+                    name: "explore"
+                    size: Theme.iconSize
+                    color: Theme.primary
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 0
+
+                    StyledText {
+                        text: "Qibla"
+                        font.pixelSize: Theme.fontSizeXSmall
+                        color: Theme.surfaceVariantText
+                    }
+
+                    StyledText {
+                        text: root.qibla + "° " + PrayerCore.compassLabel(root.qibla)
+                              + " from true north"
+                        font.pixelSize: Theme.fontSizeMedium
+                        font.weight: Theme.fontWeightMedium
+                        color: Theme.surfaceText
+                    }
+                }
+            }
+        }
+
         // ── Prayer timeline ──────────────────────────────────────────────────
         Card {
             id: timelineCard
@@ -752,7 +868,7 @@ DashTabComponent {
 
                                 StyledText {
                                     Layout.alignment: Qt.AlignHCenter
-                                    text: modelData.label
+                                    text: modelData.displayLabel || modelData.label
                                     font.pixelSize: Theme.fontSizeXSmall
                                     font.weight: timelineNode.isNext ? Theme.fontWeightBold : Font.Normal
                                     color: timelineNode.isNext
@@ -906,7 +1022,7 @@ DashTabComponent {
 
                                     StyledText {
                                         Layout.fillWidth: true
-                                        text: modelData.label
+                                        text: modelData.displayLabel || modelData.label
                                         font.pixelSize: Theme.fontSizeMedium
                                         font.weight: (prayerRow.isNext || prayerRow.isCurr)
                                                      ? Theme.fontWeightBold : Theme.fontWeight
@@ -1051,6 +1167,45 @@ DashTabComponent {
                             font.pixelSize: Theme.fontSizeSmall
                             color: Theme.surfaceVariantText
                         }
+
+                        StyledText {
+                            Layout.fillWidth: true
+                            visible: PrayerCore.playerMissing
+                            text: "No audio player found. Install mpv, ffplay, or cvlc to play recitations."
+                            font.pixelSize: Theme.fontSizeXSmall
+                            color: Theme.error
+                            wrapMode: Text.WordWrap
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: Theme.spacingXS
+                            visible: root.reciters.length > 0
+                                     && Array.isArray(pluginData.recentReciters)
+                                     && pluginData.recentReciters.length > 0
+
+                            StyledText {
+                                text: "Recent:"
+                                font.pixelSize: Theme.fontSizeXSmall
+                                color: Theme.surfaceVariantText
+                            }
+
+                            Repeater {
+                                model: Array.isArray(pluginData.recentReciters)
+                                       ? pluginData.recentReciters : []
+
+                                delegate: DButton {
+                                    required property var modelData
+                                    visible: modelData >= 0 && modelData < root.reciters.length
+                                    text: visible ? root.reciters[modelData].name : ""
+                                    variant: modelData === root.selectedReciter ? "filled" : "tonal"
+                                    buttonHeight: Theme.buttonHeightXS
+                                    onClicked: root.selectReciter(modelData)
+                                }
+                            }
+
+                            Item { Layout.fillWidth: true }
+                        }
                     }
                 }
 
@@ -1111,7 +1266,7 @@ DashTabComponent {
                                 hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: {
-                                    root.selectedReciter = modelData.index
+                                    root.selectReciter(modelData.index)
                                     root.reciterSearch = ""
                                 }
                             }
@@ -1144,13 +1299,50 @@ DashTabComponent {
                                 elide: Text.ElideRight
                             }
 
-                            DButton {
-                                visible: root.playingSurah > 0
-                                text: "Stop"
-                                iconName: "stop"
-                                variant: "tonal"
-                                buttonHeight: Theme.buttonHeightXS
-                                onClicked: root.stopQuran()
+                            RowLayout {
+                                spacing: Theme.spacingXXS
+
+                                DButton {
+                                    visible: root.playingSurah > 0
+                                    text: "Previous"
+                                    iconName: "skip_previous"
+                                    variant: "tonal"
+                                    buttonHeight: Theme.buttonHeightXS
+                                    onClicked: root.playSurah(root.selectedReciter,
+                                                              Math.max(1, root.playingSurah - 1))
+                                }
+
+                                DButton {
+                                    visible: root.playingSurah > 0
+                                    text: root.quranPaused ? "Resume" : "Pause"
+                                    iconName: root.quranPaused ? "play_arrow" : "pause"
+                                    variant: "tonal"
+                                    buttonHeight: Theme.buttonHeightXS
+                                    enabled: PrayerCore.canPause()
+                                    tooltipText: PrayerCore.canPause()
+                                                 ? "Pause or resume this surah"
+                                                 : "Pause needs mpv; install mpv to enable it"
+                                    onClicked: root.toggleQuranPause()
+                                }
+
+                                DButton {
+                                    visible: root.playingSurah > 0
+                                    text: "Next"
+                                    iconName: "skip_next"
+                                    variant: "tonal"
+                                    buttonHeight: Theme.buttonHeightXS
+                                    onClicked: root.playSurah(root.selectedReciter,
+                                                              Math.min(114, root.playingSurah + 1))
+                                }
+
+                                DButton {
+                                    visible: root.playingSurah > 0
+                                    text: "Stop"
+                                    iconName: "stop"
+                                    variant: "tonal"
+                                    buttonHeight: Theme.buttonHeightXS
+                                    onClicked: root.stopQuran()
+                                }
                             }
                         }
 

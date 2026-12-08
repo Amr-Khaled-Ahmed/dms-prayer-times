@@ -17,9 +17,29 @@ Usage:
 import os
 import sys
 import json
+import tempfile
 import urllib.request
 
 API_URL = "https://www.mp3quran.net/api/v3/reciters?language=ar"
+
+
+def atomic_write_json(path, data):
+    """Write JSON atomically so readers never see a half-written file."""
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".tmp-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def fetch(cache_path):
@@ -46,9 +66,7 @@ def fetch(cache_path):
     # Sort alphabetically (Arabic) by reciter name for a predictable browsing order
     reciters.sort(key=lambda x: x["name"])
 
-    os.makedirs(os.path.dirname(os.path.abspath(cache_path)), exist_ok=True)
-    with open(cache_path, "w", encoding="utf-8") as f:
-        json.dump({"reciters": reciters}, f, ensure_ascii=False)
+    atomic_write_json(cache_path, {"reciters": reciters})
 
     print(f"done: cached {len(reciters)} moshaf entries")
 

@@ -5,6 +5,7 @@ import qs.Common
 import qs.Widgets
 import qs.DCommon.Widgets
 import qs.Modules.Plugins
+import "."
 
 PluginSettings {
     id: root
@@ -14,6 +15,7 @@ PluginSettings {
     readonly property string pluginDir: Qt.resolvedUrl(".").toString().replace("file://", "")
 
     property string testStatus: ""
+    property string desktopStatus: ""
     property bool resetArmed: false
 
     function resolveAthanPath(path) {
@@ -23,19 +25,24 @@ PluginSettings {
         return root.pluginDir + path
     }
 
-    function testAthanSound() {
-        const path = String(root.loadValue("athanSoundPath", "") || "").trim()
+    function testAthanSound(settingKey) {
+        const key = settingKey || "athanSoundPath"
+        const path = String(root.loadValue(key, "") || "").trim()
         if (path === "") {
-            root.testStatus = "Add an Athan sound first."
+            root.testStatus = key === "fajrAthanSoundPath"
+                    ? "Add a Fajr Athan sound first, or leave it empty to use the main sound."
+                    : "Add an Athan sound first."
             return
         }
         root.testStatus = "Playing…"
-        testPlayer.command = ["sh", "-c",
-            "if command -v mpv >/dev/null 2>&1; then exec mpv --no-video --really-quiet -- \"$0\"; " +
-            "elif command -v ffplay >/dev/null 2>&1; then exec ffplay -nodisp -autoexit -loglevel quiet -- \"$0\"; " +
-            "elif command -v cvlc >/dev/null 2>&1; then exec cvlc --play-and-exit -q -- \"$0\"; " +
-            "else exit 127; fi",
-            root.resolveAthanPath(path)]
+        if (PrayerCore.playerMissing) {
+            root.testStatus = "No audio player found — install mpv, ffplay, or cvlc."
+            return
+        }
+        const volume = Number(root.loadValue("athanVolume", 100))
+        testPlayer.command = PrayerCore.playerCommandFor(
+            root.resolveAthanPath(path),
+            { volume: Number.isFinite(volume) ? volume : 100 })
         testPlayer.running = false
         testPlayer.running = true
     }
@@ -51,15 +58,45 @@ PluginSettings {
             "latitude": "",
             "longitude": "",
             "timeZoneOffset": "",
+            "timeZoneName": "",
             "calcMethod": "egypt",
             "asrMethod": "standard",
             "hijriOffset": 0,
+            "hijriAfterMaghrib": false,
+            "imsakOffset": 10,
+            "fajrOffset": 0,
+            "sunriseOffset": 0,
+            "dhuhrOffset": 0,
+            "asrOffset": 0,
+            "maghribOffset": 0,
+            "ishaOffset": 0,
             "remindersEnabled": true,
             "notifyMinutes": 15,
+            "criticalAtPrayer": true,
+            "notifyFajr": true,
+            "notifySunrise": true,
+            "notifyDhuhr": true,
+            "notifyAsr": true,
+            "notifyMaghrib": true,
+            "notifyIsha": true,
+            "jumuahExtraReminder": false,
+            "jumuahReminderMinutes": 30,
             "playAthanSound": false,
             "athanSoundPath": "",
+            "fajrAthanSoundPath": "",
+            "athanVolume": 100,
+            "athanFajr": true,
+            "athanSunrise": false,
+            "athanDhuhr": true,
+            "athanAsr": true,
+            "athanMaghrib": true,
+            "athanIsha": true,
+            "resumeQuranAfterAthan": false,
             "quranEnabled": true,
-            "showQuranInDash": true
+            "showQuranInDash": true,
+            "quranLastReciter": 0,
+            "quranLastSurah": 0,
+            "recentReciters": []
         }
         for (const key in defaults)
             root.saveValue(key, defaults[key])
@@ -257,7 +294,7 @@ PluginSettings {
                 id: autoLocToggle
                 settingKey: "autoLocation"
                 label: "Auto Detect Location"
-                description: "Resolve approximate coordinates via IP-based geolocation. Requires internet and reveals your public IP to ip-api.com."
+                description: "Resolve approximate coordinates via IP-based geolocation. Requires internet and reveals your public IP to ip-api.com. If this is off but no valid manual location is saved, the plugin falls back to this automatically."
                 defaultValue: false
             }
 
@@ -277,7 +314,7 @@ PluginSettings {
 
                 StyledText {
                     width: parent.width
-                    text: "Enter your own coordinates. Nothing is pre-filled or shared."
+                    text: "Enter your own coordinates. Nothing is pre-filled or shared. If these are empty or incomplete, automatic location is used instead."
                     font.pixelSize: Theme.fontSizeSmall
                     color: Theme.surfaceVariantText
                     wrapMode: Text.WordWrap
@@ -304,6 +341,14 @@ PluginSettings {
                     label: "UTC Offset (Hours)"
                     placeholder: "e.g. 3 or -5.5"
                     description: "Offset from UTC in hours, from -14 to +14. Fractions such as -5.5 are supported."
+                    defaultValue: ""
+                }
+
+                StringSetting {
+                    settingKey: "timeZoneName"
+                    label: "IANA Timezone (optional)"
+                    placeholder: "e.g. Africa/Cairo"
+                    description: "When set, this timezone name overrides the UTC offset for displayed times and handles daylight saving automatically."
                     defaultValue: ""
                 }
             }
@@ -365,6 +410,96 @@ PluginSettings {
                 unit: " days"
                 leftIcon: "calendar_month"
             }
+
+            ToggleSetting {
+                settingKey: "hijriAfterMaghrib"
+                label: "Advance Hijri Date After Maghrib"
+                description: "Show tomorrow's Hijri date once Maghrib begins, matching the Islamic day."
+                defaultValue: false
+            }
+
+            Divider {}
+
+            SliderSetting {
+                settingKey: "imsakOffset"
+                label: "Imsak Offset"
+                description: "Minutes before Fajr to show Imsak."
+                defaultValue: 10
+                minimum: 0
+                maximum: 60
+                unit: " min"
+                leftIcon: "moon_stars"
+            }
+
+            Divider {}
+
+            StyledText {
+                width: parent.width
+                text: "Per-prayer adjustments"
+                font.pixelSize: Theme.fontSizeSmall
+                font.weight: Theme.fontWeightBold
+                color: Theme.surfaceText
+            }
+
+            SliderSetting {
+                settingKey: "fajrOffset"
+                label: "Fajr Offset"
+                defaultValue: 0
+                minimum: -60
+                maximum: 60
+                unit: " min"
+                leftIcon: "bedtime"
+            }
+
+            SliderSetting {
+                settingKey: "sunriseOffset"
+                label: "Sunrise Offset"
+                defaultValue: 0
+                minimum: -60
+                maximum: 60
+                unit: " min"
+                leftIcon: "wb_twilight"
+            }
+
+            SliderSetting {
+                settingKey: "dhuhrOffset"
+                label: "Dhuhr Offset"
+                defaultValue: 0
+                minimum: -60
+                maximum: 60
+                unit: " min"
+                leftIcon: "wb_sunny"
+            }
+
+            SliderSetting {
+                settingKey: "asrOffset"
+                label: "Asr Offset"
+                defaultValue: 0
+                minimum: -60
+                maximum: 60
+                unit: " min"
+                leftIcon: "light_mode"
+            }
+
+            SliderSetting {
+                settingKey: "maghribOffset"
+                label: "Maghrib Offset"
+                defaultValue: 0
+                minimum: -60
+                maximum: 60
+                unit: " min"
+                leftIcon: "wb_twilight"
+            }
+
+            SliderSetting {
+                settingKey: "ishaOffset"
+                label: "Isha Offset"
+                defaultValue: 0
+                minimum: -60
+                maximum: 60
+                unit: " min"
+                leftIcon: "bedtime"
+            }
         }
     }
 
@@ -403,6 +538,78 @@ PluginSettings {
                 unit: " min"
                 leftIcon: "schedule"
             }
+
+            ToggleSetting {
+                settingKey: "criticalAtPrayer"
+                label: "Critical Notification at Prayer Time"
+                description: "Use a persistent critical notification when the prayer begins. Turn off for a normal notification."
+                defaultValue: true
+            }
+
+            Divider {}
+
+            StyledText {
+                width: parent.width
+                text: "Notify for"
+                font.pixelSize: Theme.fontSizeSmall
+                font.weight: Theme.fontWeightBold
+                color: Theme.surfaceText
+            }
+
+            ToggleSetting {
+                settingKey: "notifyFajr"
+                label: "Fajr"
+                defaultValue: true
+            }
+
+            ToggleSetting {
+                settingKey: "notifySunrise"
+                label: "Sunrise"
+                defaultValue: true
+            }
+
+            ToggleSetting {
+                settingKey: "notifyDhuhr"
+                label: "Dhuhr"
+                defaultValue: true
+            }
+
+            ToggleSetting {
+                settingKey: "notifyAsr"
+                label: "Asr"
+                defaultValue: true
+            }
+
+            ToggleSetting {
+                settingKey: "notifyMaghrib"
+                label: "Maghrib"
+                defaultValue: true
+            }
+
+            ToggleSetting {
+                settingKey: "notifyIsha"
+                label: "Isha"
+                defaultValue: true
+            }
+
+            Divider {}
+
+            ToggleSetting {
+                settingKey: "jumuahExtraReminder"
+                label: "Extra Jumu'ah Reminder"
+                description: "On Fridays, send an additional reminder before Dhuhr."
+                defaultValue: false
+            }
+
+            SliderSetting {
+                settingKey: "jumuahReminderMinutes"
+                label: "Jumu'ah Reminder Lead Time"
+                defaultValue: 30
+                minimum: 0
+                maximum: 120
+                unit: " min"
+                leftIcon: "mosque"
+            }
         }
     }
 
@@ -439,6 +646,79 @@ PluginSettings {
                 defaultValue: ""
             }
 
+            StringSetting {
+                settingKey: "fajrAthanSoundPath"
+                label: "Fajr Athan Sound (optional)"
+                placeholder: "assets/fajr-athan.mp3"
+                description: "Use a different sound for Fajr. Leave empty to use the main Athan sound."
+                defaultValue: ""
+            }
+
+            SliderSetting {
+                settingKey: "athanVolume"
+                label: "Athan Volume"
+                defaultValue: 100
+                minimum: 0
+                maximum: 100
+                unit: "%"
+                leftIcon: "volume_up"
+            }
+
+            Divider {}
+
+            StyledText {
+                width: parent.width
+                text: "Play Athan for"
+                font.pixelSize: Theme.fontSizeSmall
+                font.weight: Theme.fontWeightBold
+                color: Theme.surfaceText
+            }
+
+            ToggleSetting {
+                settingKey: "athanFajr"
+                label: "Fajr"
+                defaultValue: true
+            }
+
+            ToggleSetting {
+                settingKey: "athanSunrise"
+                label: "Sunrise"
+                defaultValue: false
+            }
+
+            ToggleSetting {
+                settingKey: "athanDhuhr"
+                label: "Dhuhr"
+                defaultValue: true
+            }
+
+            ToggleSetting {
+                settingKey: "athanAsr"
+                label: "Asr"
+                defaultValue: true
+            }
+
+            ToggleSetting {
+                settingKey: "athanMaghrib"
+                label: "Maghrib"
+                defaultValue: true
+            }
+
+            ToggleSetting {
+                settingKey: "athanIsha"
+                label: "Isha"
+                defaultValue: true
+            }
+
+            Divider {}
+
+            ToggleSetting {
+                settingKey: "resumeQuranAfterAthan"
+                label: "Resume Quran After Athan"
+                description: "If a surah was playing when the Athan started, resume it afterwards."
+                defaultValue: false
+            }
+
             RowLayout {
                 width: parent.width
                 spacing: Theme.spacingM
@@ -449,6 +729,14 @@ PluginSettings {
                     variant: "tonal"
                     buttonHeight: Theme.buttonHeightXS
                     onClicked: root.testAthanSound()
+                }
+
+                DButton {
+                    text: "Test Fajr"
+                    iconName: "play_arrow"
+                    variant: "tonal"
+                    buttonHeight: Theme.buttonHeightXS
+                    onClicked: root.testAthanSound("fajrAthanSoundPath")
                 }
 
                 StyledText {
@@ -510,6 +798,59 @@ PluginSettings {
                 font.pixelSize: Theme.fontSizeXSmall
                 color: Theme.surfaceVariantText
                 wrapMode: Text.WordWrap
+            }
+        }
+    }
+
+    // ── Desktop Widget ───────────────────────────────────────────────────────
+    DCard {
+        id: desktopCard
+        width: parent.width
+        height: desktopContent.implicitHeight + desktopCard.pad * 2
+        pad: Theme.spacingL
+
+        Column {
+            id: desktopContent
+            width: parent.width
+            spacing: Theme.spacingM
+
+            SectionHeader {
+                title: "Desktop Widget"
+                subtitle: "Place prayer times directly on the desktop."
+                iconName: "widgets"
+            }
+
+            StyledText {
+                width: parent.width
+                text: "Adds a compact prayer countdown card to the desktop. You can add more than one instance and move or resize each from the desktop editor."
+                font.pixelSize: Theme.fontSizeSmall
+                color: Theme.surfaceVariantText
+                wrapMode: Text.WordWrap
+            }
+
+            RowLayout {
+                width: parent.width
+                spacing: Theme.spacingM
+
+                DButton {
+                    text: "Add Desktop Widget"
+                    iconName: "add"
+                    variant: "filled"
+                    buttonHeight: Theme.buttonHeightXS
+                    onClicked: {
+                        SettingsData.createDesktopWidgetInstance(
+                            root.pluginId, "Prayer Times", {}, "desktopWidgetInstances")
+                        root.desktopStatus = "Desktop widget added. Open the desktop editor to position it."
+                    }
+                }
+
+                StyledText {
+                    Layout.fillWidth: true
+                    text: root.desktopStatus
+                    font.pixelSize: Theme.fontSizeSmall
+                    color: Theme.tertiary
+                    wrapMode: Text.WordWrap
+                }
             }
         }
     }

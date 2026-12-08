@@ -1,8 +1,8 @@
 {
   "id": "prayerTimesEnhanced",
   "name": "Prayer Times Enhanced",
-  "description": "Offline Islamic prayer times with a Dankbar countdown, Dashboard tab and card, Athan alerts, and a Quran recitation browser/player. Choose from seven calculation methods and two Asr conventions. Auto-location requests ip-api.com; Quran audio streams from mp3quran.net.",
-  "version": "1.8.0",
+  "description": "Offline Islamic prayer times with a Dankbar countdown, Dashboard tab and card, desktop widget, Athan alerts, and a Quran recitation browser/player. Choose from seven calculation methods and two Asr conventions. Auto-location requests ip-api.com; Quran audio streams from mp3quran.net.",
+  "version": "1.9.1",
   "author": "Amr Khaled Ahmed",
   "requires_dms": ">=2.0.0",
   "icon": "mosque",
@@ -10,12 +10,14 @@
   "capabilities": [
     "dankbar-widget",
     "dash-tab",
-    "dash-card"
+    "dash-card",
+    "desktop-widget"
   ],
   "components": {
     "widget": "./PrayerWidget.qml",
     "dash": "./PrayerDashTab.qml",
-    "dashCard": "./PrayerDashCard.qml"
+    "dashCard": "./PrayerDashCard.qml",
+    "desktop": "./PrayerDesktopWidget.qml"
   },
   "settings": "./PrayerSettings.qml",
   "dash": {
